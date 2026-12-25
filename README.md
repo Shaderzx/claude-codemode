@@ -52,7 +52,7 @@ The script is the body of an async function, so top-level `await` and `return` b
 | `describeTool(name)` | Returns `{ name, description, input }`, where `input` is the tool's arguments as a TypeScript type when known (see "Arguments" below). For a name the session does not have, `input` says so and names up to three similar tools |
 | `ask(prompt, { model, system, maxTokens, effort })` | One completion with no tools through the session's own API client, by `haiku` unless `model` names another; resolves to the reply's text. For boiling large data down inside the script, so only the answer reaches Claude |
 | Image and PDF markers | An image or PDF in a tool's result reaches the script as a marker such as `[image #1 image/png 12KB]`. A marker that appears in the output brings the picture with it, and Claude sees it |
-| `store(k, v)` / `load(k)` | Keep small JSON values from one script run to the next (kept in the mod's store) |
+| `store(k, v)` / `load(k)` | Keep small JSON values from one script run to the next (kept in the mod's store, per session). `load("name")` with the name written out gives the value with or without `await`; a `load()`, `sh()`, `read()` or `ask()` result used as text before it is awaited stops the script and says so, instead of putting `[object Promise]` into a path |
 | `exit()` | Stop the script early, counted as a success |
 
 An optional first line sets limits: `// @options: {"timeout_ms": 600000, "max_output_chars": 20000}`. Both values shown are the defaults; `timeout_ms` is held between 1 second and 1 hour, `max_output_chars` between 1,000 and 1,000,000. Only the first non-blank line counts, so a script can carry that text inside a string.

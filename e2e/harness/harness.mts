@@ -503,7 +503,7 @@ const $ = {
     set: async (k: string, v: unknown) => { store[k] = v },
     delete: async (k: string) => { delete store[k] },
   },
-  session: { version: async () => ({ version: '2.1.325' }) },
+  session: { version: async () => ({ version: '2.1.325' }), id: async () => 'session-' + sessionNumber },
   model: { complete: async (r: { model: string; prompt: string }) => ({ isAnswered: true, text: 'answer from ' + r.model + ' to: ' + r.prompt.slice(0, 60) }) },
 }
 
@@ -516,6 +516,7 @@ const flatten = (r: unknown): { text: string; attachments: number } => {
 }
 
 const out: { description?: string; results: { text: string; attachments: number; ms: number }[]; calls: typeof calls; store: typeof store } = { results: [], calls, store }
+let sessionNumber = 0
 const startSession = async () => {
   registered.length = 0
   await handlers['session.start']?.($, { cwd }, engine(async () => ({})))
@@ -531,7 +532,7 @@ for (const s of c.steps) {
     await handlers['session.compact']?.($, { trigger: 'manual', ...(s.compactAgent ? { agentId: s.compactAgent } : {}) }, engine(async () => (s.compactSkipped ? { skip: 'kept by a hook' } : { messages: [] })))
     continue
   }
-  if (s.newSession) { await startSession(); continue }
+  if (s.newSession) { sessionNumber++; await startSession(); continue }
   if (s.script !== undefined) {
     const r = await handlers['tool.call']?.($, { tool: 'mcp__codemode__run', script: s.script }, engine(async () => ({})))
     out.results.push({ ...flatten(r), ms: Date.now() - started })

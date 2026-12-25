@@ -1755,3 +1755,43 @@ test('read() goes on past a page shorter than it asked for while Read says more 
   writeFileSync(f, Array.from({ length: 3000 }, (_, i) => 'row ' + i).join('\n') + '\n');
   expect(one('return (await read(' + JSON.stringify(f) + ')).split("\\n").length', { tools: NO_BASH, shortPages: 700 })).toBe('3001');
 });
+
+test('A value kept with store() comes back from load() in a later script with or without await', () => {
+  const out = run({
+    tools: NO_BASH,
+    steps: [
+      { script: 'await store("D", "/work/console"); await store("list", [1, 2]); return "kept"' },
+      { script: 'const D = load("D")\nreturn D + "/src"' },
+      { script: 'const D = await load("D")\nconst list = load("list")\nreturn [`${D}/src`, list.length, load("missing") === undefined]' },
+      { script: 'return await load("D").then((d) => d + "/then")' },
+      { script: 'await store("D", "/work/engine")\nreturn load("D") + "/now"' },
+    ],
+  });
+  expect(out.results[1]!.text).toBe('/work/console/src');
+  expect(JSON.parse(out.results[2]!.text)).toEqual(['/work/console/src', 2, true]);
+  expect(out.results[3]!.text).toBe('/work/console/then');
+  expect(out.results[4]!.text).toBe('/work/engine/now');
+});
+
+test('A result used as text before it is awaited stops the script at that line and says to await it', () => {
+  const text = one('const root = sh("pwd")\nreturn await read(root + "/package.json")');
+  expect(text).toContain('sh() was used as text before it finished: write await sh(');
+  expect(text).toContain('script.js:2');
+  expect(text).not.toContain('[object Promise]');
+  expect(one('const key = "D"\nreturn `${load(key)}/src`')).toContain('load() was used as text before it finished: write await load(');
+});
+
+test('Two sessions that keep a value under the same name each get their own back', () => {
+  const out = run({
+    tools: NO_BASH,
+    steps: [
+      { script: 'await store("D", "/work/first")\nreturn load("D")' },
+      { newSession: true },
+      { script: 'return String(load("D"))' },
+      { script: 'await store("D", "/work/second")\nreturn load("D")' },
+    ],
+  });
+  expect(out.results.map((r) => r.text)).toEqual(['/work/first', 'undefined', '/work/second']);
+  const kept = Object.entries(out.store).filter(([key]) => key.endsWith(':D')).map(([, value]) => value);
+  expect(kept).toEqual(['/work/first', '/work/second']);
+});

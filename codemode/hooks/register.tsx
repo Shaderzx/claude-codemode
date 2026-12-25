@@ -76,7 +76,7 @@ export const describeRun = (names: ReadonlySet<string>, denied: ReadonlyMap<stri
     '- ask(prompt, { model = "haiku", system, maxTokens = 1024 }?): one completion by another model, without tools; boil large data down with it so only the answer reaches you.',
     '- Images and PDFs arrive as markers like [image #1 image/png 12KB]; a marker in the output attaches the picture for you to see.',
     '- ALL_TOOLS: [{ name, description }] (first sentences); searchTools(query, { limit = 8 }?) ranks them.',
-    '- store(key, value) / load(key): small JSON values kept across runs. exit(): stop successfully. btoa, atob, TextEncoder, TextDecoder and Buffer work.',
+    '- await store(key, value) / await load(key): small JSON values this session keeps across runs. exit(): stop successfully. btoa, atob, TextEncoder, TextDecoder and Buffer work.',
     'No fetch, timers, process, require or import: only tools reach the outside world.',
     '',
     'Common arguments:',
@@ -90,6 +90,9 @@ export const describeRun = (names: ReadonlySet<string>, denied: ReadonlyMap<stri
     example,
   ].join('\n')
 }
+
+const LOADED_NAME = /\bload\(\s*(['"`])([^'"`$\\\n]+)\1\s*\)/g
+const CHAINED_LOAD = /\bload\([^)]*\)\s*\.\s*(?:then|catch|finally)\b/
 
 const RUNNER = String.raw`
 // Before Node 25 the permission model does not block the network.
@@ -245,7 +248,7 @@ const isDedup = (t) => {
   const rows = String(t).split('\n').filter((l) => /^\s*\d+\t/.test(l))
   return rows.length <= 2 && /^\s*1\t\S[^\n]* \[unchanged \d+L · lean-ctx read-dedup\]\s*$/.test(rows[0] || '')
 }
-async function main({ script, tools: all, dir, timeout, texts, cwd, home, denied: deniedList, shell: shellPref, seen: seenList }) {
+async function main({ script, tools: all, dir, timeout, texts, cwd, home, denied: deniedList, shell: shellPref, seen: seenList, kept }) {
   fs.mkdirSync(dir, { recursive: true })
   const started = Date.now()
   let room = 1000000
@@ -321,6 +324,11 @@ async function main({ script, tools: all, dir, timeout, texts, cwd, home, denied
       }
       return res
     }
+  }
+  const held = new Map(Object.entries(kept || {}).map(([k, v]) => [k, v === null ? undefined : v]))
+  const awaited = (name, fn) => (...args) => {
+    const early = () => { throw new TypeError(name + '() was used as text before it finished: write await ' + name + '(...)') }
+    return Object.defineProperties(fn(...args), { [Symbol.toPrimitive]: { value: early }, toString: { value: early } })
   }
   const byIdent = new Map(all.map((t) => [ident(t.name), t.name]))
   const names = new Set(all.map((t) => t.name))
@@ -802,19 +810,30 @@ async function main({ script, tools: all, dir, timeout, texts, cwd, home, denied
         throw new ReferenceError('TEXT.' + k + ' is no // @text block; the blocks here are: ' + (Object.keys(t).join(', ') || 'none'))
       },
     }),
-    sh, quote, read, write, edit, waitFor, deadline,
+    sh: awaited('sh', sh), quote, read: awaited('read', read), write, edit, waitFor, deadline,
     btoa, atob, TextEncoder, TextDecoder, Buffer,
     text: (v) => { keep('item', show(v), v) },
     console: { log, info: log, warn: log, error: log, debug: log },
     describeTool: async (name) => (await req('describe', { tool: resolve(name) })).value,
-    ask: async (prompt, opts) => {
+    ask: awaited('ask', async (prompt, opts) => {
       const o = opts && typeof opts === 'object' ? opts : {}
       const r = await req('ask', { prompt: String(prompt), model: o.model, system: o.system, maxTokens: o.maxTokens, effort: o.effort })
       if (!r.ok) throw new Error('ask: ' + r.error)
       return r.text
+    }),
+    store: async (key, value) => {
+      const name = String(key)
+      const body = value === undefined ? undefined : JSON.stringify(value)
+      if (held.has(name)) held.set(name, body)
+      const r = await req('store', { key: name, value })
+      if (!r.ok) throw new Error('store: ' + r.error)
     },
-    store: async (key, value) => { const r = await req('store', { key: String(key), value }); if (!r.ok) throw new Error('store: ' + r.error) },
-    load: async (key) => (await req('load', { key: String(key) })).value,
+    load: (key) => {
+      const name = String(key)
+      if (!held.has(name)) return awaited('load', async () => (await req('load', { key: name })).value)()
+      const body = held.get(name)
+      return body === undefined ? undefined : JSON.parse(body)
+    },
     exit: () => { throw new Exit() },
   })
   vm.runInContext('(() => { const parse = JSON.parse; JSON.parse = function (text, reviver) { let tried = false; const watch = typeof reviver === "function" ? function (...a) { tried = true; return reviver.apply(this, a) } : reviver; try { return parse.call(JSON, text, watch) } catch (e) { if (tried || !(e instanceof SyntaxError)) throw e; let s; try { s = String(text) } catch { s = typeof text }; throw new SyntaxError(e.message + " (the text starts: " + JSON.stringify(s.slice(0, 60)) + (s.length > 60 ? "…" : "") + ")") } } })()', ctx, { filename: 'codemode-prelude.js' })
@@ -1723,6 +1742,16 @@ export const register: Register = (on) => {
     const root = `${home}/.claude/codemode/runs`
     const dir = `${root}/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${++runs}`
 
+    const session = Promise.resolve()
+      .then(() => $.session.id())
+      .then((id) => String(id || 'none'), () => 'none')
+    const slot = async (key: string): Promise<string> => `script:${await session}:${key}`
+    const keptFor = async (body: string): Promise<Record<string, string | null>> => {
+      if (CHAINED_LOAD.test(body)) return {}
+      const names = [...new Set([...body.matchAll(LOADED_NAME)].map((found) => found[2]!))]
+      const values = await Promise.all(names.map(async (name) => $.store.get(await slot(name))))
+      return Object.fromEntries(names.map((name, i) => [name, values[i] === undefined ? null : JSON.stringify(values[i])]))
+    }
     const versionOf = (path: string): Promise<string | undefined> =>
       $.fs.stat(path, { resolve: true }).then(
         (s) => (typeof s?.mtimeMs === 'number' ? `${s.mtimeMs}:${s.size}` : undefined),
@@ -1732,7 +1761,7 @@ export const register: Register = (on) => {
     const handle = async (m: Request): Promise<Record<string, unknown>> => {
       const p = m.payload
       if (m.kind === 'store') {
-        const key = `script:${String(p.key)}`
+        const key = await slot(String(p.key))
         if (p.value === undefined) await $.store.delete(key)
         else await $.store.set(key, p.value as never)
         return { ok: true }
@@ -1743,7 +1772,7 @@ export const register: Register = (on) => {
         const now = was === undefined ? undefined : await versionOf(path)
         return { ok: true, fresh: was !== undefined && now !== undefined && now === was }
       }
-      if (m.kind === 'load') return { ok: true, value: await $.store.get(`script:${String(p.key)}`) }
+      if (m.kind === 'load') return { ok: true, value: await $.store.get(await slot(String(p.key))) }
       if (m.kind === 'cut') {
         if (typeof p.tool === 'string' && SHELL_RE.test(p.tool)) cut.add(p.tool)
         return { ok: true }
@@ -2188,7 +2217,7 @@ export const register: Register = (on) => {
     try {
       const child = $.process.spawn({
         argv: [node, '--permission', `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`, '-e', RUNNER],
-        input: JSON.stringify({ script, tools: all, dir, timeout, texts: pre.texts, cwd, home, denied: [...deniedTools.keys()], shell: await $.env.get('CODEMODE_SHELL'), seen: [...readPaths] }),
+        input: JSON.stringify({ script, tools: all, dir, timeout, texts: pre.texts, cwd, home, denied: [...deniedTools.keys()], shell: await $.env.get('CODEMODE_SHELL'), seen: [...readPaths], kept: await keptFor(script) }),
       })
       for await (const piece of child) {
         if (piece.stream === 'stderr') {
